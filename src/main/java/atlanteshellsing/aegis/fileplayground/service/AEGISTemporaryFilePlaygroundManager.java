@@ -2,6 +2,8 @@ package atlanteshellsing.aegis.fileplayground.service;
 
 import atlanteshellsing.aegis.fileplayground.model.TemporaryFilePlaygroundSession;
 import atlanteshellsing.aegis.fileplayground.model.TemporaryFilePlaygroundState;
+import atlanteshellsing.aegis.fileplayground.persistence.TemporaryFilePlaygroundCleanupRegistry;
+import atlanteshellsing.aegis.logging.AEGISLogger;
 
 import java.awt.*;
 import java.io.IOException;
@@ -22,16 +24,16 @@ import java.util.stream.Collectors;
  */
 public class AEGISTemporaryFilePlaygroundManager {
 
+    // --- Fields ---
     private final Path playgroundRoot;
     private final Map<UUID, TemporaryFilePlaygroundSession> sessions;
     private final PlaygroundOSIntegration osIntegration;
     private final PlaygroundDeletion deletion;
+    private final TemporaryFilePlaygroundCleanupRegistry cleanupRegistry;
 
-    /**
-     * Creates a manager using the provided playground root.
-     *
-     * @param playgroundRoot root directory for all Temporary File Playground sessions
-     */
+    // --- Constructors ---
+
+    
     public AEGISTemporaryFilePlaygroundManager(Path playgroundRoot) {
         this(playgroundRoot, new DesktopPlaygroundOSIntegration());
     }
@@ -40,14 +42,34 @@ public class AEGISTemporaryFilePlaygroundManager {
         this(playgroundRoot, osIntegration, AEGISTemporaryFilePlaygroundManager::deletePathRecursively);
     }
 
-    AEGISTemporaryFilePlaygroundManager(Path playgroundRoot, PlaygroundOSIntegration osIntegration, PlaygroundDeletion deletion) {
-        this.playgroundRoot = Objects.requireNonNull(playgroundRoot, "playgroundRoot cannot be null")
-                .toAbsolutePath()
-                .normalize();
-        this.osIntegration = Objects.requireNonNull(osIntegration, "osIntegration cannot be null");
-        this.deletion = Objects.requireNonNull(deletion, "deletion cannot be null");
-        this.sessions = new LinkedHashMap<>();
+    public AEGISTemporaryFilePlaygroundManager(Path playgroundRoot, TemporaryFilePlaygroundCleanupRegistry cleanupRegistry) {
+        this(playgroundRoot, new DesktopPlaygroundOSIntegration(), AEGISTemporaryFilePlaygroundManager::deletePathRecursively, cleanupRegistry);
     }
+
+    AEGISTemporaryFilePlaygroundManager(Path playgroundRoot, PlaygroundOSIntegration osIntegration, PlaygroundDeletion deletion) {
+        this(playgroundRoot, osIntegration, deletion, new TemporaryFilePlaygroundCleanupRegistry(playgroundRoot));
+    }
+
+    AEGISTemporaryFilePlaygroundManager(Path playgroundRoot, PlaygroundOSIntegration osIntegration, PlaygroundDeletion deletion, TemporaryFilePlaygroundCleanupRegistry cleanupRegistry) {
+
+        this.playgroundRoot = Objects.requireNonNull(
+                        playgroundRoot, "PlaygroundRoot cannot be null.").toAbsolutePath().normalize();
+
+        this.osIntegration = Objects.requireNonNull(osIntegration, "OSIntegration cannot be null.");
+
+        this.deletion = Objects.requireNonNull(deletion, "Deletion cannot be null.");
+
+        this.cleanupRegistry = Objects.requireNonNull(cleanupRegistry, "CleanupRegistry cannot be null.");
+
+        if(!this.playgroundRoot.equals(cleanupRegistry.getPlaygroundRoot())) {
+            throw new IllegalArgumentException("Cleanup registry playground root must match manager playground root.");
+        }
+
+        this.sessions = new LinkedHashMap<>();
+        restorePendingCleanupSessions();
+    }
+
+    // --- Methods ---
 
     /**
      * Creates a new Temporary File Playground session.
@@ -147,13 +169,50 @@ public class AEGISTemporaryFilePlaygroundManager {
         } catch (IOException e) {
             TemporaryFilePlaygroundSession pendingCleanup = session.asPendingCleanup();
             sessions.put(sessionId, pendingCleanup);
-            throw new IllegalStateException(
-                    "Failed to delete playground workspace; session is pending cleanup: " + workspacePath,
-                    e
-            );
+            IllegalStateException failure = new IllegalStateException(
+                    "Failed to delete playground workspace; session is pending cleanup: " + workspacePath, e);
+            try {
+                cleanupRegistry.save(pendingCleanup);
+            } catch (IOException | RuntimeException persistenceFailure) {
+                AEGISLogger.log(AEGISLogger.AEGISLogKey.AEGIS_TOOL, AEGISLogger.AEGISLogLevel.SEVERE,
+                        "Failed to persist pending cleanup for session " + sessionId + " at " + workspacePath,
+                        persistenceFailure);
+                failure.addSuppressed(persistenceFailure);
+            }
+            throw failure;
         }
 
         sessions.remove(sessionId);
+    }
+
+    /**
+     * Records successful cleanup. The caller must already have deleted the workspace.
+     * This method and manager initialization never attempt deletion.
+     */
+    public synchronized void markCleanupComplete(UUID sessionId) {
+        TemporaryFilePlaygroundSession session = getSession(sessionId);
+        if(session.state() != TemporaryFilePlaygroundState.PENDING_CLEANUP) {
+            throw new IllegalStateException("Session is not pending cleanup: " + sessionId);
+        }
+
+        try {
+            cleanupRegistry.remove(sessionId);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to remove completed cleanup from registry: " + sessionId, e);
+        }
+
+        // Keep the in-memory entry if removing persistent metadata fails.
+        sessions.remove(sessionId);
+    }
+
+    private void restorePendingCleanupSessions() {
+        try {
+            for(TemporaryFilePlaygroundSession session : cleanupRegistry.load()) {
+                sessions.put(session.id(), session);
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to load Temporary File Playground cleanup registry", e);
+        }
     }
 
     private Path validateSelectedPath(UUID sessionId, Path selectedPath, boolean mustBeFile) {
