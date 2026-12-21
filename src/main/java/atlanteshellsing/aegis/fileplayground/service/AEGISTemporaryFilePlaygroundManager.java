@@ -15,12 +15,13 @@ import java.util.List;
 import java.util.stream.Collectors;
 
 /**
- * Manages Temporary File Playground sessions for the current application run.
+ * Manages Temporary File Playground sessions.
  *
  * Current behavior:
  * - Creates session folders under the configured playground root
  * - Tracks session metadata in memory
  * - Allows multiple playground sessions to remain open at once
+ * - Persists and restores pending-cleanup sessions across application restarts
  */
 public class AEGISTemporaryFilePlaygroundManager {
 
@@ -33,7 +34,6 @@ public class AEGISTemporaryFilePlaygroundManager {
 
     // --- Constructors ---
 
-    
     public AEGISTemporaryFilePlaygroundManager(Path playgroundRoot) {
         this(playgroundRoot, new DesktopPlaygroundOSIntegration());
     }

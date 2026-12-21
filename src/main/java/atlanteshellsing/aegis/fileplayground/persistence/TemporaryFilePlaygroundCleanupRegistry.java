@@ -6,6 +6,8 @@ import atlanteshellsing.aegis.logging.AEGISLogger;
 
 import java.io.IOException;
 import java.net.URI;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -16,7 +18,7 @@ import java.util.*;
 /**
  * Stores only PENDING_CLEANUP metadata. Loading never deletes a workspace.
  * One ASCII, tab-separated record per line: UUID, createdAt, state, file URI.
- * Use one registry instance per playground root within the running application.
+ * Registry writers coordinate through a sibling lock file.
  */
 public class TemporaryFilePlaygroundCleanupRegistry {
 
@@ -26,6 +28,9 @@ public class TemporaryFilePlaygroundCleanupRegistry {
 
     private final Path playgroundRoot;
     private final Path registryPath;
+    private static final Object JVM_WRITE_LOCK = new Object();
+    private enum ReadMode {RESTORE, UPDATE}
+    private final Path lockPath;
 
     // --- Constructors ---
     public TemporaryFilePlaygroundCleanupRegistry(Path playgroundRoot) {
@@ -35,73 +40,101 @@ public class TemporaryFilePlaygroundCleanupRegistry {
     public TemporaryFilePlaygroundCleanupRegistry(Path playgroundRoot, Path registryPath) {
         this.playgroundRoot = Objects.requireNonNull(playgroundRoot, "PlaygroundRoot cannot be null.").toAbsolutePath().normalize();
         this.registryPath = Objects.requireNonNull(registryPath, "RegistryPath cannot be null.").toAbsolutePath().normalize();
+        this.lockPath = this.registryPath.resolveSibling(this.registryPath.getFileName() + ".lock");
     }
 
     // --- Methods ---
-    /** Missing files are empty; malformed individual rows are logged and skipped. */
+    /** Restore only workspaces that can be validated now. */
     public synchronized List<TemporaryFilePlaygroundSession> load() throws IOException {
         try {
-            final List<String> lines;
-
-            try {
-                // The writer emits ASCII. Latin-1 preserves bad bytes per row so a
-                // damaged row cannot cause decoding to discard the whole registry.
-                lines = Files.readAllLines(registryPath, StandardCharsets.ISO_8859_1);
-            } catch (NoSuchFileException e) {
-                return List.of();
-            }
-
-            Map<UUID, TemporaryFilePlaygroundSession> entries = new LinkedHashMap<>();
-
-            for(int x = 0; x < lines.size(); x++) {
-                String line = lines.get(x);
-                if(line.isBlank() || line.startsWith("#")) continue;
-
-                try {
-                    TemporaryFilePlaygroundSession session = parseEntry(line);
-                    entries.put(session.id(), session);
-                } catch (IllegalArgumentException | DateTimeParseException e) {
-                    log(AEGISLogger.AEGISLogLevel.WARNING,
-                            "Skipped cleanup registry entry at " + registryPath + ":" + (x + 1)
-                                    + " (" + e.getMessage() + ")", null);
-                }
-            }
-
-            return List.copyOf(entries.values());
+            return List.copyOf(readEntries(ReadMode.RESTORE).values());
         } catch (IOException e) {
             log(AEGISLogger.AEGISLogLevel.SEVERE, "Failed to load cleanup registry at " + registryPath, e);
             throw e;
         }
     }
 
-    /** Saves or replaces one entry; normal OPEN sessions are rejected. */
-    public synchronized void save(TemporaryFilePlaygroundSession session) throws IOException {
-        Objects.requireNonNull(session, "session cannot be null");
-
-        if(session.state() != TemporaryFilePlaygroundState.PENDING_CLEANUP) {
-            throw new IllegalArgumentException("Cannot save an OPEN session to the cleanup registry.");
+    private Map<UUID, TemporaryFilePlaygroundSession> readEntries(ReadMode mode) throws IOException {
+        Map<UUID, TemporaryFilePlaygroundSession> entries = new LinkedHashMap<>();
+        final List<String> lines;
+        try {
+            // The writer emits ASCII. Latin-1 isolates invalid bytes to their own row.
+            lines = Files.readAllLines(registryPath, StandardCharsets.ISO_8859_1);
+        } catch (NoSuchFileException e) {
+            return entries;
         }
 
-        Path workspace = validateWorkspacePath(session.workspacePath());
-        Map<UUID, TemporaryFilePlaygroundSession> entries = entriesByID();
-        entries.put(session.id(), new TemporaryFilePlaygroundSession(session.id(), workspace, session.createdAt(), session.state()));
-        write(entries.values());
-    }
+        for(int x = 0; x < lines.size(); x++) {
+            String line = lines.get(x);
+            if(line.isBlank() || line.startsWith("#")) continue;
 
-    /** Call after successful cleanup; removing an unknown ID is a no-op. */
-    public synchronized void remove(UUID sessionID) throws IOException {
-        Objects.requireNonNull(sessionID, "sessionID cannot be null");
-        Map<UUID, TemporaryFilePlaygroundSession> entries = entriesByID();
-        if(entries.remove(sessionID) != null) write(entries.values());
-    }
-
-    private Map<UUID, TemporaryFilePlaygroundSession> entriesByID() throws IOException {
-        Map<UUID, TemporaryFilePlaygroundSession> entries = new LinkedHashMap<>();
-        for (TemporaryFilePlaygroundSession session : load()) entries.put(session.id(), session);
+            String location = registryPath + ":" + (x + 1);
+            try {
+                var session = parseEntry(line);
+                try {
+                    validateWorkspacePath(session.workspacePath());
+                    entries.put(session.id(), session);
+                } catch (IOException e) {
+                    // An inaccessible workspace may become readable again later.
+                    // Preserve its metadata on unrelated writes, never restore it unchecked.
+                    if(mode == ReadMode.UPDATE) entries.putIfAbsent(session.id(), session);
+                    log(AEGISLogger.AEGISLogLevel.WARNING,
+                            "Could not verify workspace for " + session.id() + " at " + location
+                                    + " (" + e.getMessage() + ")", null);
+                }
+            } catch (IllegalArgumentException | DateTimeParseException e) {
+                log(AEGISLogger.AEGISLogLevel.WARNING,
+                        "Skipped cleanup registry entry at " + location + " (" + e.getMessage() + ")", null);
+            }
+        }
         return entries;
     }
 
-    private TemporaryFilePlaygroundSession parseEntry(String line) throws IOException {
+    /** Saves or replaces one pending session. */
+    public synchronized void save(TemporaryFilePlaygroundSession session) throws IOException {
+        Objects.requireNonNull(session, "session cannot be null");
+        if(session.state() != TemporaryFilePlaygroundState.PENDING_CLEANUP) {
+            throw new IllegalArgumentException("Only PENDING_CLEANUP sessions can be persisted.");
+        }
+
+        Path workspace = validateWorkspacePath(session.workspacePath());
+        updateRegistry(session.id(), new TemporaryFilePlaygroundSession(
+                session.id(), workspace, session.createdAt(), session.state()));
+    }
+
+    /** Call after successful cleanup. Removing an unknown ID is a no-op. */
+    public synchronized void remove(UUID sessionID) throws IOException {
+        Objects.requireNonNull(sessionID, "sessionID cannot be null");
+        if(Files.notExists(lockPath) && Files.notExists(registryPath)) return;
+        updateRegistry(sessionID, null);
+    }
+
+    /** A null replacement removes the ID. Both operations share one locked transaction. */
+    private void updateRegistry(UUID id, TemporaryFilePlaygroundSession replacement) throws IOException {
+        synchronized (JVM_WRITE_LOCK) {
+            try {
+                Files.createDirectories(registryPath.getParent());
+                // Lock a stable sibling because write() replaces the registry file itself.
+                try(FileChannel channel = FileChannel.open(lockPath,
+                        StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+                    FileLock ignored = channel.lock()) {
+                    var entries = readEntries(ReadMode.UPDATE);
+                    if(replacement != null) {
+                        entries.put(id, replacement);
+                    } else if(entries.remove(id) == null) {
+                        return;
+                    }
+                    write(entries.values());
+                }
+            } catch (IOException e) {
+                log(AEGISLogger.AEGISLogLevel.SEVERE,
+                        "Failed to update cleanup registry at " + registryPath + " for " + id, e);
+                throw e;
+            }
+        }
+    }
+
+    private TemporaryFilePlaygroundSession parseEntry(String line) {
         if(line.chars().anyMatch(character -> character > 127)) {
             throw new IllegalArgumentException("non-ASCII data in record");
         }
@@ -120,7 +153,7 @@ public class TemporaryFilePlaygroundCleanupRegistry {
         URI uri = URI.create(fields[3]);
         if(!"file".equalsIgnoreCase(uri.getScheme())) throw new IllegalArgumentException("Workspace must be a file URI.");
 
-        Path workspacePath = validateWorkspacePath(Path.of(uri));
+        Path workspacePath = Path.of(uri).toAbsolutePath().normalize();
         return new TemporaryFilePlaygroundSession(id, workspacePath, createdAt, state);
     }
 
@@ -130,45 +163,44 @@ public class TemporaryFilePlaygroundCleanupRegistry {
             throw new IllegalArgumentException("Unsafe workspace outside or equal to playground root: " + normalized);
         }
 
-        if (registryPath.startsWith(normalized)) {
-            throw new IllegalArgumentException("unsafe workspace contains the cleanup registry: " + normalized);
+        if(normalized.startsWith(registryPath) || registryPath.startsWith(normalized)
+                || normalized.startsWith(lockPath) || lockPath.startsWith(normalized)) {
+            throw new IllegalArgumentException("Workspace overlaps cleanup metadata: " + normalized);
         }
 
         final Path realRoot;
         try {
             realRoot = playgroundRoot.toRealPath();
-        } catch (NoSuchFileException  e) {
-            // Missing workspaces/root may legitimately remain in persisted metadata.
+        } catch (NoSuchFileException e) {
             return normalized;
         }
 
-        // A lexical prefix alone cannot detect a junction/symlink escaping the root.
-        // Check existing ancestors too, including when the workspace itself is missing.
-        for(Path current = normalized; !current.equals(playgroundRoot); current = current.getParent()) {
+        // Check parents first, so a file or link is rejected before checking its children.
+        Path current = playgroundRoot;
+        for(Path part : playgroundRoot.relativize(normalized)) {
+            current = current.resolve(part);
             final BasicFileAttributes attributes;
             try {
                 attributes = Files.readAttributes(current, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
             } catch (NoSuchFileException e) {
-                continue;
+                // A missing workspace is allowed. Its existing parents have been checked.
+                break;
             }
 
-            if(attributes.isSymbolicLink()) {
-                throw new IllegalArgumentException("Unsafe workspace contains a symbolic link: " + normalized);
+            if(attributes.isSymbolicLink() || !attributes.isDirectory()) {
+                throw new IllegalArgumentException("Workspace path contains a link or non-directory: " + current);
             }
-
             Path realPath = current.toRealPath();
             if(!realPath.startsWith(realRoot) || realPath.equals(realRoot)) {
                 throw new IllegalArgumentException("Unsafe workspace resolves outside or to playground root: " + normalized);
             }
         }
-
         return normalized;
     }
 
     private void write(Collection<TemporaryFilePlaygroundSession> sessions) throws IOException {
         Path temporaryFile = null;
         try {
-            Files.createDirectories(registryPath.getParent());
             List<String> lines = new ArrayList<>();
             lines.add(HEADER);
             for(TemporaryFilePlaygroundSession session : sessions) {
@@ -182,9 +214,6 @@ public class TemporaryFilePlaygroundCleanupRegistry {
             } catch (AtomicMoveNotSupportedException e) {
                 Files.move(temporaryFile, registryPath, StandardCopyOption.REPLACE_EXISTING);
             }
-        } catch (IOException e) {
-            log(AEGISLogger.AEGISLogLevel.SEVERE, "Failed to write cleanup registry: " + registryPath, e);
-            throw e;
         } finally {
             if(temporaryFile != null) {
                 try {

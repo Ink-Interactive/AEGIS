@@ -10,7 +10,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.time.Instant;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -177,5 +181,99 @@ class TemporaryFilePlaygroundCleanupRegistryTest {
         Path blockedParent = Files.writeString(tempDir.resolve("blocked"), "a file, not a directory");
         var registry = new TemporaryFilePlaygroundCleanupRegistry(root(), blockedParent.resolve("cleanup.registry"));
         assertThrows(IOException.class, () -> registry.save(pending(root().resolve("workspace"))));
+    }
+
+    @Test
+    void invalidWorkspaceBetweenGoodRowsDoesNotAbortStartup() throws Exception {
+        var first = pending(root().resolve("first"));
+        var last = pending(root().resolve("last"));
+        Path registryFile = registry().getRegistryPath();
+        writeLines(List.of(
+                line(first),
+                line(pending(registryFile.resolve("child"))),
+                line(last)));
+
+        assertEquals(List.of(first, last), registry().load());
+    }
+
+    @Test
+    void workspaceBelowAnOrdinaryFileCannotBlockOtherRows() throws Exception {
+        Files.createDirectories(root());
+        Path file = Files.writeString(root().resolve("ordinary-file"), "data");
+        var valid = pending(root().resolve("valid"));
+        writeLines(List.of(line(pending(file.resolve("child"))), line(valid)));
+
+        assertEquals(List.of(valid), registry().load());
+    }
+
+    @Test
+    void workspaceIoFailureIsSkippedWithoutErasingItsRecordOnOtherWrites() throws Exception {
+        // An oversized component forces a metadata lookup error without changing permissions.
+        int length = FileSystems.getDefault().getSeparator().equals("\\") ? 33_000 : 1_024;
+        var inaccessible = pending(root().resolve("x".repeat(length)));
+        var first = pending(root().resolve("first"));
+        var last = pending(root().resolve("last"));
+        var added = pending(root().resolve("added"));
+        writeLines(List.of(line(first), line(inaccessible), line(last)));
+
+        assertEquals(List.of(first, last), registry().load());
+        registry().save(added);
+        registry().remove(first.id());
+        assertEquals(List.of(last, added), registry().load());
+        assertTrue(Files.readString(registry().getRegistryPath()).contains(inaccessible.id().toString()));
+
+        registry().remove(inaccessible.id());
+        assertFalse(Files.readString(registry().getRegistryPath()).contains(inaccessible.id().toString()));
+    }
+
+    @Test
+    void lockFileAndItsChildrenAreNeverWorkspaces() throws Exception {
+        Path lock = root().resolve("pending-cleanup.registry.lock");
+        var valid = pending(root().resolve("valid"));
+        writeLines(List.of(line(pending(lock)), line(pending(lock.resolve("child"))), line(valid)));
+
+        assertEquals(List.of(valid), registry().load());
+        assertThrows(IllegalArgumentException.class, () -> registry().save(pending(lock)));
+    }
+
+    @Test
+    void lockFailureLeavesExistingEntriesIntact() throws Exception {
+        var first = pending(root().resolve("first"));
+        var second = pending(root().resolve("second"));
+        writeLines(List.of(line(first)));
+        Files.createDirectory(root().resolve("pending-cleanup.registry.lock"));
+
+        assertThrows(IOException.class, () -> registry().save(second));
+        assertThrows(IOException.class, () -> registry().remove(first.id()));
+        assertEquals(List.of(first), registry().load());
+    }
+
+    @Test
+    void independentRegistriesPreserveConcurrentSavesAndRemovals() throws Exception {
+        var first = pending(root().resolve("first"));
+        var second = pending(root().resolve("second"));
+        var third = pending(root().resolve("third"));
+        var a = registry();
+        var b = registry();
+
+        runTogether(() -> a.save(first), () -> b.save(second));
+        assertEquals(Set.of(first, second), Set.copyOf(registry().load()));
+
+        runTogether(() -> a.remove(first.id()), () -> b.save(third));
+        assertEquals(Set.of(second, third), Set.copyOf(registry().load()));
+    }
+
+    private void runTogether(org.junit.jupiter.api.function.Executable left,
+                             org.junit.jupiter.api.function.Executable right) throws Exception {
+        var ready = new CountDownLatch(2);
+        try(var executor = Executors.newFixedThreadPool(2)) {
+            var tasks = List.of(left, right).stream().map(action -> executor.submit(() -> {
+                ready.countDown();
+                assertTrue(ready.await(5, TimeUnit.SECONDS));
+                assertDoesNotThrow(action);
+                return null;
+            })).toList();
+            for(var task : tasks) task.get(10, TimeUnit.SECONDS);
+        }
     }
 }
